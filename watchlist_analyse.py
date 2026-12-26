@@ -29,7 +29,7 @@ v5: Filter "Läuft bereits": Liegt der Kurs mehr als 10 % über dem 200-Tage-Sch
     Leere Kurszeilen (Yahoo außerhalb der Handelszeit) werden direkt verworfen.
 
 Aufruf:  python watchlist_analyse.py watchlist.json > ergebnis.json
-watchlist.json: [["Rocket Lab", "NASDAQ:RKLB", "Im Depot"], ["Infineon", "ETR:IFX", "Im Depot"], ...]
+watchlist.json: [["Beispiel AG", "NASDAQ:ABCD", "Beobachten"], ...]
   (dritter Wert = Status aus der Watchlist, optional; "Spaßdepot" schaltet den Wachstumsmodus ein,
    ebenso eine negative Gewinnmarge)
 Ausgabe: {"rows": [...Tabellenzeilen inkl. Kopfzeile...], "alerts": [...]}
