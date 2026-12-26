@@ -1,4 +1,4 @@
-"""Watchlist-Analyse (v11: Rücksetzer-Grenze je nach Schwankung (ruhig −18 %, mittel −25 %, wild −30 %); v10: besonders schonender Abruf (5-9 s Pause) mit Pausen und Abbruch bei Yahoo-Sperre): Rücksetzer, Qualitaet, Bewertung, Ergebnis-Ampel, Turnaround.
+"""Watchlist-Analyse (v12: einzelne Yahoo-Aussetzer werden am Ende einmal mit längerer Pause nachgeholt; v11: Rücksetzer-Grenze je nach Schwankung (ruhig −18 %, mittel −25 %, wild −30 %); v10: besonders schonender Abruf (5-9 s Pause) mit Pausen und Abbruch bei Yahoo-Sperre): Rücksetzer, Qualitaet, Bewertung, Ergebnis-Ampel, Turnaround.
 
 v7: Turnaround-Modul (Spalte AE "Turnaround", 2 Jahre Kurshistorie): "🔄 Kandidat", wenn die Aktie
     mind. 40 % unter dem 2-Jahres-Hoch steht, das Tief mind. ca. 2 Monate her ist und der Kurs
@@ -473,6 +473,66 @@ def fmt(x):
     return round(float(x), 4)
 
 
+def analyse_one(yf, name, sym, status, stand):
+    """Analysiert eine Aktie. Gibt (row, alert oder None, turnaround_ok) zurück, wirft bei Fehlern."""
+    t = yf.Ticker(sym)
+    df = t.history(period="2y", interval="1d", auto_adjust=True).dropna(subset=["Close"])
+    if len(df) < 60:
+        raise ValueError("zu wenig Kursdaten")
+    s = signals(df)
+    try:
+        info = t.info or {}
+    except Exception:
+        info = {}
+    is_equity = info.get("quoteType", "EQUITY") == "EQUITY"
+    q, qv = quality(info) if is_equity else (None, {})
+    if is_equity and q is None:
+        # Yahoo sperrt die Fundamentaldaten zeitweise (401/429); ohne sie wäre das Ergebnis
+        # nur aus Kursdaten und könnte fälschlich 🟢 zeigen -> lieber als Fehler melden
+        raise ValueError("keine Fundamentaldaten von Yahoo (evtl. Sperre, später erneut)")
+    val, vv = valuation(info) if is_equity else (None, {})
+    n_sig = sum(s["signals"].values())
+    margin = info.get("profitMargins")
+    growth_mode = is_equity and (
+        (status or "").strip().lower() == "spaßdepot" or (margin is not None and margin < 0))
+    gm = {}
+    dil = dilution(t) if is_equity else None
+    if growth_mode:
+        gm = growth_metrics(info, dil)
+        q = growth_quality(gm)
+        val = growth_valuation(info)
+        ver = growth_verdict(q, n_sig, val, gm, s)
+        modus = "Wachstum"
+    else:
+        ver = verdict(q, n_sig, val, qv.get("weakest"), s)
+        modus = "Standard" if is_equity else "Krypto/Sonstiges"
+    row = [name, sym, stand, fmt(s["close"]), fmt(s["chg"]), fmt(s["rsi"]), n_sig]
+    row += ["✓" if s["signals"][k] else "–" for k in HEADER[7:14]]
+    row += [q if q is not None else "", fmt(qv.get("growth")), fmt(qv.get("margin")),
+            ("ja" if qv["fcf"] > 0 else "nein") if qv.get("fcf") is not None else "",
+            fmt(qv.get("de")), fmt(qv.get("roe")),
+            val if val is not None else "", fmt(vv.get("peg")), fmt(vv.get("fpe")), fmt(vv.get("ps")),
+            ver, ""]
+    # Name hinter das Farbsymbol, damit man in langen Tabellen nicht verrutscht
+    row[HEADER.index("Ergebnis")] = f"{ver[0]} {name} |{ver[1:]}"
+    rw = gm.get("runway")
+    row += [modus, fmt(gm.get("r40")),
+            ("unbegrenzt" if rw == float("inf") else fmt(rw)) if rw is not None else "",
+            fmt(gm.get("dil"))]
+    ta_txt, ta_ok = turnaround(df, info, t, dil, is_equity)
+    row.append(ta_txt)
+    alert = None
+    if ver.startswith("🟢") or abs(s["chg"]) >= 0.08:
+        alert = {"aktie": name, "ticker": sym, "ergebnis": ver, "tag_pct": round(s["chg"] * 100, 1)}
+    return row, alert, ta_ok
+
+
+def fehler_row(name, sym, stand, text):
+    err = [name, sym, stand] + [""] * (len(HEADER) - 3)
+    err[HEADER.index("Ergebnis")] = text
+    return err
+
+
 def main():
     import yfinance as yf
 
@@ -481,7 +541,12 @@ def main():
     rows, alerts, turnarounds = [HEADER], [], []
     pause_min, pause_max = 5.0, 9.0   # Sekunden Pause zwischen zwei Aktien (schonend fuer Yahoo)
     max_fehler_folge = 4              # so viele Yahoo-Fehler in Folge -> Abbruch, nicht weiter nachfragen
+    # v12: Nachholrunde für einzelne Aussetzer (nicht bei vermuteter Sperre)
+    max_nachholen = 8                 # mehr Fehler = eher ein Yahoo-Problem -> nicht nachholen
+    nach_pause_start = 60             # Sekunden Wartezeit vor der Nachholrunde
+    nach_pause_min, nach_pause_max = 15.0, 25.0
     fehler_folge, gesperrt, erste = 0, False, True
+    fehlgeschlagen = []               # (Zeilenindex, name, sym, status)
     for entry in wl:
         name, gt = (entry + [None, None])[:2]
         status = entry[2] if len(entry) > 2 else ""
@@ -492,74 +557,51 @@ def main():
         sym = yf_symbol(gt)
         if gesperrt:
             # Yahoo hat mehrfach hintereinander abgelehnt: keine weiteren Anfragen schicken
-            err = [name, sym, stand] + [""] * (len(HEADER) - 3)
-            err[HEADER.index("Ergebnis")] = "Fehler: Yahoo-Sperre vermutet, nicht abgefragt (Abbruch zum Schutz)"
-            rows.append(err)
+            rows.append(fehler_row(name, sym, stand,
+                                   "Fehler: Yahoo-Sperre vermutet, nicht abgefragt (Abbruch zum Schutz)"))
             continue
         if not erste:
             time.sleep(random.uniform(pause_min, pause_max))
         erste = False
         try:
-            t = yf.Ticker(sym)
-            df = t.history(period="2y", interval="1d", auto_adjust=True).dropna(subset=["Close"])
-            if len(df) < 60:
-                raise ValueError("zu wenig Kursdaten")
-            s = signals(df)
-            try:
-                info = t.info or {}
-            except Exception:
-                info = {}
-            is_equity = info.get("quoteType", "EQUITY") == "EQUITY"
-            q, qv = quality(info) if is_equity else (None, {})
-            if is_equity and q is None:
-                # Yahoo sperrt die Fundamentaldaten zeitweise (401/429); ohne sie wäre das Ergebnis
-                # nur aus Kursdaten und könnte fälschlich 🟢 zeigen -> lieber als Fehler melden
-                raise ValueError("keine Fundamentaldaten von Yahoo (evtl. Sperre, später erneut)")
-            val, vv = valuation(info) if is_equity else (None, {})
-            n_sig = sum(s["signals"].values())
-            margin = info.get("profitMargins")
-            growth_mode = is_equity and (
-                (status or "").strip().lower() == "spaßdepot" or (margin is not None and margin < 0))
-            gm = {}
-            dil = dilution(t) if is_equity else None
-            if growth_mode:
-                gm = growth_metrics(info, dil)
-                q = growth_quality(gm)
-                val = growth_valuation(info)
-                ver = growth_verdict(q, n_sig, val, gm, s)
-                modus = "Wachstum"
-            else:
-                ver = verdict(q, n_sig, val, qv.get("weakest"), s)
-                modus = "Standard" if is_equity else "Krypto/Sonstiges"
-            row = [name, sym, stand, fmt(s["close"]), fmt(s["chg"]), fmt(s["rsi"]), n_sig]
-            row += ["✓" if s["signals"][k] else "–" for k in HEADER[7:14]]
-            row += [q if q is not None else "", fmt(qv.get("growth")), fmt(qv.get("margin")),
-                    ("ja" if qv["fcf"] > 0 else "nein") if qv.get("fcf") is not None else "",
-                    fmt(qv.get("de")), fmt(qv.get("roe")),
-                    val if val is not None else "", fmt(vv.get("peg")), fmt(vv.get("fpe")), fmt(vv.get("ps")),
-                    ver, ""]
-            # Name hinter das Farbsymbol, damit man in langen Tabellen nicht verrutscht
-            row[HEADER.index("Ergebnis")] = f"{ver[0]} {name} |{ver[1:]}"
-            rw = gm.get("runway")
-            row += [modus, fmt(gm.get("r40")),
-                    ("unbegrenzt" if rw == float("inf") else fmt(rw)) if rw is not None else "",
-                    fmt(gm.get("dil"))]
-            ta_txt, ta_ok = turnaround(df, info, t, dil, is_equity)
-            row.append(ta_txt)
+            row, alert, ta_ok = analyse_one(yf, name, sym, status, stand)
+            rows.append(row)
+            if alert:
+                alerts.append(alert)
             if ta_ok:
                 turnarounds.append(name)
-            rows.append(row)
             fehler_folge = 0
-            if ver.startswith("🟢") or abs(s["chg"]) >= 0.08:
-                alerts.append({"aktie": name, "ticker": sym, "ergebnis": ver, "tag_pct": round(s["chg"] * 100, 1)})
         except Exception as ex:  # eine Aktie darf den Lauf nicht abbrechen
-            err = [name, sym, stand] + [""] * (len(HEADER) - 3)
-            err[HEADER.index("Ergebnis")] = f"Fehler: {ex}"
-            rows.append(err)
+            rows.append(fehler_row(name, sym, stand, f"Fehler: {ex}"))
+            fehlgeschlagen.append((len(rows) - 1, name, sym, status))
             fehler_folge += 1
             if fehler_folge >= max_fehler_folge:
                 gesperrt = True
-    json.dump({"rows": rows, "alerts": alerts, "turnarounds": turnarounds}, sys.stdout, ensure_ascii=False)
+
+    # Nachholrunde: einzelne Aussetzer einmal mit längerer Pause erneut abfragen
+    nachgeholt = []
+    if fehlgeschlagen and not gesperrt and len(fehlgeschlagen) <= max_nachholen:
+        time.sleep(nach_pause_start)
+        fehler_in_folge = 0
+        for i, (idx, name, sym, status) in enumerate(fehlgeschlagen):
+            if i:
+                time.sleep(random.uniform(nach_pause_min, nach_pause_max))
+            try:
+                row, alert, ta_ok = analyse_one(yf, name, sym, status, stand)
+                rows[idx] = row
+                if alert:
+                    alerts.append(alert)
+                if ta_ok:
+                    turnarounds.append(name)
+                nachgeholt.append(name)
+                fehler_in_folge = 0
+            except Exception as ex:
+                rows[idx] = fehler_row(name, sym, stand, f"Fehler (auch im 2. Versuch): {ex}")
+                fehler_in_folge += 1
+                if fehler_in_folge >= 2:  # Yahoo will gerade nicht -> nicht weiter nachbohren
+                    break
+    json.dump({"rows": rows, "alerts": alerts, "turnarounds": turnarounds, "nachgeholt": nachgeholt},
+              sys.stdout, ensure_ascii=False)
 
 
 if __name__ == "__main__":
