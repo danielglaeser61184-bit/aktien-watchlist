@@ -1,4 +1,4 @@
-"""Watchlist-Analyse (v12: einzelne Yahoo-Aussetzer werden am Ende einmal mit längerer Pause nachgeholt; v11: Rücksetzer-Grenze je nach Schwankung (ruhig −18 %, mittel −25 %, wild −30 %); v10: besonders schonender Abruf (5-9 s Pause) mit Pausen und Abbruch bei Yahoo-Sperre): Rücksetzer, Qualitaet, Bewertung, Ergebnis-Ampel, Turnaround.
+"""Watchlist-Analyse (v13: 🟢 nur, wenn der Umsatz nicht dauerhaft schrumpft (Quartal unter −10 % und Geschäftsjahr im Minus -> höchstens 🟡); v12: einzelne Yahoo-Aussetzer werden am Ende einmal mit längerer Pause nachgeholt; v11: Rücksetzer-Grenze je nach Schwankung (ruhig −18 %, mittel −25 %, wild −30 %); v10: besonders schonender Abruf (5-9 s Pause) mit Pausen und Abbruch bei Yahoo-Sperre): Rücksetzer, Qualitaet, Bewertung, Ergebnis-Ampel, Turnaround.
 
 v7: Turnaround-Modul (Spalte AE "Turnaround", 2 Jahre Kurshistorie): "🔄 Kandidat", wenn die Aktie
     mind. 40 % unter dem 2-Jahres-Hoch steht, das Tief mind. ca. 2 Monate her ist und der Kurs
@@ -362,6 +362,36 @@ def growth_reason(m: dict) -> str:
     return "schwach"
 
 
+UMSATZ_SCHRUMPF_GRENZE = -0.10   # v13: Quartal (ggü. Vorjahr) schlechter als −10 % ...
+
+
+def umsatz_geschaeftsjahr(t):
+    """Umsatzveränderung letztes Geschäftsjahr ggü. Vorjahr (z. B. -0.18), sonst None."""
+    try:
+        inc = t.income_stmt
+        if inc is None or inc.empty or "Total Revenue" not in inc.index:
+            return None
+        rev = inc.loc["Total Revenue"].dropna()
+        if len(rev) < 2 or not rev.iloc[1]:
+            return None
+        return float(rev.iloc[0] / rev.iloc[1] - 1)   # Spalten: neuestes Jahr zuerst
+    except Exception:
+        return None
+
+
+def umsatz_bremse(ver, g, t):
+    """v13: 🟢 nur, wenn der Umsatz nicht dauerhaft schrumpft. Greift nur, wenn das letzte Quartal
+    mehr als 10 % unter dem Vorjahresquartal liegt UND auch das letzte Geschäftsjahr geschrumpft ist.
+    Fehlen die Jahreszahlen, bleibt alles wie es ist (keine Strafe ohne Beleg)."""
+    if not ver.startswith("🟢") or g is None or g >= UMSATZ_SCHRUMPF_GRENZE:
+        return ver
+    gj = umsatz_geschaeftsjahr(t)
+    if gj is None or gj >= 0:
+        return ver
+    zusatz = f" · Umsatz schrumpft (Quartal {g*100:.0f} %, Geschäftsjahr {gj*100:.0f} %)".replace("-", "−")
+    return "🟡" + ver[1:] + zusatz
+
+
 def verdict(q, n_sig, val, weakest, s):
     if q is not None and q < 60:
         base = "🔴 Schwach: " + (weakest or "Qualität niedrig")
@@ -505,6 +535,8 @@ def analyse_one(yf, name, sym, status, stand):
         modus = "Wachstum"
     else:
         ver = verdict(q, n_sig, val, qv.get("weakest"), s)
+        if is_equity:
+            ver = umsatz_bremse(ver, qv.get("growth"), t)
         modus = "Standard" if is_equity else "Krypto/Sonstiges"
     row = [name, sym, stand, fmt(s["close"]), fmt(s["chg"]), fmt(s["rsi"]), n_sig]
     row += ["✓" if s["signals"][k] else "–" for k in HEADER[7:14]]
